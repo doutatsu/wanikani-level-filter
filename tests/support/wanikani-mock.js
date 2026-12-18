@@ -193,6 +193,18 @@ function installWaniKaniMocks(opts) {
     }, 10))
   };
 
+  // WaniKani's "finish each subject before the next" quiz setting. Like the
+  // library, a write re-applies the current queue without running callbacks.
+  let completeSubjectsInOrder = null;
+  wk.orderWrites = [];
+  Object.defineProperty(window.wkQueue, 'completeSubjectsInOrder', {
+    get: () => completeSubjectsInOrder,
+    set: (value) => {
+      completeSubjectsInOrder = value;
+      wk.orderWrites.push(value);
+    }
+  });
+
   // Like the library: re-apply for the incoming page, asynchronously, before
   // Turbo swaps it in.
   document.addEventListener('turbo:before-render', (event) => {

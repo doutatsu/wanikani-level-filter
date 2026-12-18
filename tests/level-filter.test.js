@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { startHarness, SCRIPT, ALL_IDS, idsOfLevel, wkSrsOf } = require('./support/wanikani-mock');
 
 const LEVEL_KEY = 'wk-level-filter-selection';
+const BACK_TO_BACK_KEY = 'wk-level-filter-back-to-back';
 
 let harness;
 before(async () => {
@@ -352,6 +353,70 @@ describe('quiz statistics', () => {
     const queue = await activeQueue(page);
     assert.equal(queue.length, 7);
     assert.ok(done.every(id => !queue.includes(id)));
+    await page.close();
+  });
+});
+
+describe('back-to-back toggle', () => {
+  const toggleState = page => page.evaluate(key => {
+    const button = document.getElementById('level-filter-back-to-back-toggle');
+    return {
+      pressed: button.getAttribute('aria-pressed'),
+      title: button.title,
+      stored: localStorage.getItem(key),
+      writes: window.__wk.orderWrites,
+      setting: window.wkQueue.completeSubjectsInOrder
+    };
+  }, BACK_TO_BACK_KEY);
+
+  test('is off by default and leaves WaniKani\'s setting untouched', async () => {
+    const { page } = await openReview();
+    const toggle = await toggleState(page);
+    assert.equal(toggle.pressed, 'false');
+    assert.match(toggle.title, /^Mixed:/);
+    assert.deepEqual(toggle.writes, [], 'another script may manage this setting');
+    await page.close();
+  });
+
+  test('switching it on finishes each item before the next, without rebuilding the queue', async () => {
+    const { page } = await openReview({ storage: { [LEVEL_KEY]: '3' } });
+    const queueBefore = await activeQueue(page);
+    const callsBefore = await page.evaluate(() => window.__wk.calls.length);
+
+    await page.click('#level-filter-back-to-back-toggle');
+    await page.waitForTimeout(50);
+    const toggle = await toggleState(page);
+    assert.equal(toggle.pressed, 'true');
+    assert.match(toggle.title, /^Back-to-back:/);
+    assert.equal(toggle.stored, 'on');
+    assert.deepEqual(toggle.writes, [true]);
+    assert.equal(await page.evaluate(() => window.__wk.calls.length), callsBefore, 'the filter did not run again');
+    assert.deepEqual(await activeQueue(page), queueBefore);
+
+    await page.click('#level-filter-back-to-back-toggle');
+    await page.waitForTimeout(50);
+    const off = await toggleState(page);
+    assert.equal(off.pressed, 'false');
+    assert.equal(off.stored, null);
+    assert.deepEqual(off.writes, [true, null], 'handed back rather than forced to false');
+    await page.close();
+  });
+
+  test('is remembered and applied when a review page opens', async () => {
+    const { page } = await openReview({ storage: { [BACK_TO_BACK_KEY]: 'on' } });
+    const toggle = await toggleState(page);
+    assert.equal(toggle.pressed, 'true');
+    assert.equal(toggle.setting, true);
+    await page.close();
+  });
+
+  test('is handed back when leaving reviews, and applied again on the next session', async () => {
+    const { page } = await openReview({ storage: { [BACK_TO_BACK_KEY]: 'on' } });
+    await goToDashboard(page);
+    assert.equal(await page.evaluate(() => window.wkQueue.completeSubjectsInOrder), null, 'lessons must not inherit it');
+    await turboVisit(page, '/subjects/review', ALL_IDS);
+    assert.equal(await page.evaluate(() => window.wkQueue.completeSubjectsInOrder), true);
+    assert.equal((await toggleState(page)).pressed, 'true');
     await page.close();
   });
 });
