@@ -2,7 +2,7 @@
 // @name         WaniKani Level Filter
 // @namespace    wanikani-level-filter
 // @description  Filter reviews by level during active review sessions
-// @version      1.7.0
+// @version      1.8.0
 // @author       doutatsu
 // @match        https://www.wanikani.com/*
 // @match        https://preview.wanikani.com/*
@@ -42,6 +42,13 @@
   // Order the toggle button cycles through on each click, derived from
   // SORT_LABELS so the two can never drift apart.
   const SORT_CYCLE = Object.keys(SORT_LABELS);
+  const BACK_TO_BACK_STORAGE_KEY = 'wk-level-filter-back-to-back';
+  // Tooltip per state of the back-to-back toggle; like the sort labels, each
+  // also says what the next click will do.
+  const BACK_TO_BACK_TITLES = {
+    on: 'Back-to-back: finish each item\'s meaning and reading before the next item (click to mix items)',
+    off: 'Mixed: questions from different items can alternate (click to finish each item back-to-back)'
+  };
   const HEADER_CHECK_INTERVAL = 100; // ms
   const HEADER_TIMEOUT = 5000; // ms
   const EMPTY_QUEUE_CLASS = 'level-filter-empty-queue';
@@ -51,6 +58,7 @@
     container: 'level-filter-container',
     dropdown: 'level-filter-dropdown',
     sortToggle: 'level-filter-sort-toggle',
+    backToBackToggle: 'level-filter-back-to-back-toggle',
     noItemsMessage: 'level-filter-no-items-message'
   };
 
@@ -164,7 +172,8 @@
     }
 
     #${UI_IDS.container} #${UI_IDS.dropdown},
-    #${UI_IDS.container} #${UI_IDS.sortToggle} {
+    #${UI_IDS.container} #${UI_IDS.sortToggle},
+    #${UI_IDS.container} #${UI_IDS.backToBackToggle} {
       margin: 0;
       font-size: 11px;
       line-height: 1;
@@ -188,32 +197,57 @@
       min-width: 100px;
     }
 
-    #${UI_IDS.container} #${UI_IDS.sortToggle} {
+    #${UI_IDS.container} #${UI_IDS.sortToggle},
+    #${UI_IDS.container} #${UI_IDS.backToBackToggle} {
       padding: 4px 8px;
       white-space: nowrap;
       text-align: center;
+    }
+
+    #${UI_IDS.container} #${UI_IDS.sortToggle} {
       /* Hold a constant width across "SRS ↓" / "SRS ↑" / "SRS —" so cycling the
          mode does not resize the pill under the pointer. */
       min-width: 58px;
     }
 
     #${UI_IDS.container} #${UI_IDS.dropdown}:hover,
-    #${UI_IDS.container} #${UI_IDS.sortToggle}:hover {
+    #${UI_IDS.container} #${UI_IDS.sortToggle}:hover,
+    #${UI_IDS.container} #${UI_IDS.backToBackToggle}:hover {
       background: #f2f2f2;
       box-shadow:
         0 0 0 1px oklch(0 0 0 / 0.2),
         0 1px 3px oklch(0 0 0 / 0.16);
     }
 
-    /* Tactile press. Only the toggle: a native select opens its popup on
+    /* Tactile press. Only the buttons: a native select opens its popup on
        pointer-down, so scaling it would animate against the open menu. */
-    #${UI_IDS.container} #${UI_IDS.sortToggle}:active {
+    #${UI_IDS.container} #${UI_IDS.sortToggle}:active,
+    #${UI_IDS.container} #${UI_IDS.backToBackToggle}:active {
       background: #e8e8e8;
       scale: 0.96;
     }
 
+    /* Back-to-back switched on: filled with the focus ring's blue, so the on
+       state reads at a glance against the dark pill. */
+    #${UI_IDS.container} #${UI_IDS.backToBackToggle}[aria-pressed="true"] {
+      color: #fff;
+      background: oklch(0.55 0.17 255);
+      box-shadow:
+        0 0 0 1px oklch(0 0 0 / 0.2),
+        0 1px 2px oklch(0 0 0 / 0.12);
+    }
+
+    #${UI_IDS.container} #${UI_IDS.backToBackToggle}[aria-pressed="true"]:hover {
+      background: oklch(0.5 0.17 255);
+    }
+
+    #${UI_IDS.container} #${UI_IDS.backToBackToggle}[aria-pressed="true"]:active {
+      background: oklch(0.45 0.17 255);
+    }
+
     #${UI_IDS.container} #${UI_IDS.dropdown}:focus-visible,
-    #${UI_IDS.container} #${UI_IDS.sortToggle}:focus-visible {
+    #${UI_IDS.container} #${UI_IDS.sortToggle}:focus-visible,
+    #${UI_IDS.container} #${UI_IDS.backToBackToggle}:focus-visible {
       outline: none;
       box-shadow:
         0 0 0 1px oklch(0 0 0 / 0.2),
@@ -222,10 +256,12 @@
 
     @media (prefers-reduced-motion: reduce) {
       #${UI_IDS.container} #${UI_IDS.dropdown},
-      #${UI_IDS.container} #${UI_IDS.sortToggle} {
+      #${UI_IDS.container} #${UI_IDS.sortToggle},
+      #${UI_IDS.container} #${UI_IDS.backToBackToggle} {
         transition-duration: 1ms;
       }
-      #${UI_IDS.container} #${UI_IDS.sortToggle}:active {
+      #${UI_IDS.container} #${UI_IDS.sortToggle}:active,
+      #${UI_IDS.container} #${UI_IDS.backToBackToggle}:active {
         scale: 1;
       }
       .${NOTIFICATION_CLASS} {
@@ -291,7 +327,11 @@
     userClickedHome: false,
     // The wkQueue our filter is registered with, so Turbo navigation does not
     // register it twice
-    queueFilterOwner: null
+    queueFilterOwner: null,
+    // Whether we have switched on back-to-back (the Queue Manipulator's
+    // completeSubjectsInOrder), so it is handed back when we switch it off or
+    // the user leaves reviews
+    backToBackApplied: false
   };
 
   // ============================================
@@ -439,8 +479,10 @@
     container.appendChild(label);
     container.appendChild(dropdown);
 
-    // Add the SRS sort-direction toggle next to the dropdown
+    // Add the SRS sort-direction toggle next to the dropdown, then the
+    // back-to-back toggle
     container.appendChild(createSortToggle());
+    container.appendChild(createBackToBackToggle());
 
     return container;
   }
@@ -469,6 +511,39 @@
     });
 
     return button;
+  }
+
+  /**
+   * Create the button that switches back-to-back reviews on and off
+   * @returns {HTMLButtonElement} The toggle button element
+   */
+  function createBackToBackToggle() {
+    const button = createElement('button', {
+      id: UI_IDS.backToBackToggle,
+      text: 'B2B',
+      attrs: { type: 'button', 'aria-label': 'Back-to-back reviews' }
+    });
+
+    updateBackToBackToggle(button);
+
+    button.addEventListener('click', () => {
+      saveBackToBack(!isBackToBackEnabled());
+      updateBackToBackToggle(button);
+      // No refresh needed: changing the setting re-applies the queue itself
+      applyBackToBackSetting();
+    });
+
+    return button;
+  }
+
+  /**
+   * Show the back-to-back toggle's state: pressed while it is on.
+   * @param {HTMLButtonElement} button - The toggle button
+   */
+  function updateBackToBackToggle(button) {
+    const enabled = isBackToBackEnabled();
+    button.setAttribute('aria-pressed', String(enabled));
+    button.title = enabled ? BACK_TO_BACK_TITLES.on : BACK_TO_BACK_TITLES.off;
   }
 
   /**
@@ -1023,6 +1098,44 @@
     showLevelSwitchNotification(fromLevel, toLevel, itemCount, reviewedThisSession);
   }
 
+  /**
+   * Tell WaniKani whether to finish each subject - both its meaning and its
+   * reading - before moving on to the next one ("back-to-back"). This is the
+   * Queue Manipulator's completeSubjectsInOrder, WaniKani's own quiz setting
+   * (and its behaviour in extra study), so the queue's order - including the
+   * SRS sort - is then followed strictly.
+   *
+   * While the toggle is off the setting is left alone, so another script that
+   * manages it is not overridden; it is only handed back (set to null) if we
+   * had switched it on. Changing it makes the Queue Manipulator re-apply the
+   * queue, and WaniKani then forgets a half-answered item: that item is asked
+   * in full again.
+   */
+  function applyBackToBackSetting() {
+    const wkQueue = window.wkQueue;
+    if (!wkQueue || !('completeSubjectsInOrder' in wkQueue)) {
+      return;
+    }
+    if (isBackToBackEnabled()) {
+      wkQueue.completeSubjectsInOrder = true;
+      state.backToBackApplied = true;
+    } else {
+      releaseBackToBackSetting();
+    }
+  }
+
+  /**
+   * Hand the back-to-back setting back if we switched it on. The Queue
+   * Manipulator keeps it for the whole page, lesson quizzes included, so this
+   * also runs when the user leaves reviews.
+   */
+  function releaseBackToBackSetting() {
+    if (state.backToBackApplied && window.wkQueue) {
+      window.wkQueue.completeSubjectsInOrder = null;
+    }
+    state.backToBackApplied = false;
+  }
+
   // ============================================
   // SECTION 6.5: FINISHED SUBJECTS
   // ============================================
@@ -1186,6 +1299,27 @@
     } else {
       // Descending is the default, so no need to persist it
       localStorage.removeItem(SORT_STORAGE_KEY);
+    }
+  }
+
+  /**
+   * Whether back-to-back reviews are switched on (off by default)
+   * @returns {boolean} True if each item should be finished before the next
+   */
+  function isBackToBackEnabled() {
+    return localStorage.getItem(BACK_TO_BACK_STORAGE_KEY) === 'on';
+  }
+
+  /**
+   * Save the back-to-back choice to localStorage
+   * @param {boolean} enabled - Whether back-to-back reviews are on
+   */
+  function saveBackToBack(enabled) {
+    if (enabled) {
+      localStorage.setItem(BACK_TO_BACK_STORAGE_KEY, 'on');
+    } else {
+      // Off is the default, so no need to persist it
+      localStorage.removeItem(BACK_TO_BACK_STORAGE_KEY);
     }
   }
 
@@ -1693,6 +1827,9 @@
 
     state.initialized = true;
 
+    // Independent of the item data, so straight away
+    applyBackToBackSetting();
+
     loadItemData()
       .then((loaded) => {
         if (!loaded) {
@@ -1778,6 +1915,9 @@
 
     // Undo the position:relative we forced onto WaniKani's scroll container
     restorePatchedScrollContainer();
+
+    // Keep back-to-back to reviews: lesson quizzes would inherit it otherwise
+    releaseBackToBackSetting();
 
     resetSessionTracking();
   }
