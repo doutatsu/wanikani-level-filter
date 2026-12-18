@@ -2,7 +2,7 @@
 // @name         WaniKani Level Filter
 // @namespace    wanikani-level-filter
 // @description  Filter reviews by level during active review sessions
-// @version      1.6.0
+// @version      1.6.1
 // @author       doutatsu
 // @match        https://www.wanikani.com/*
 // @match        https://preview.wanikani.com/*
@@ -240,12 +240,15 @@
   const state = {
     subjectLevelMap: {},
     subjectSrsMap: {}, // Map of subject_id -> srs_stage
-    availableLevels: [], // Array of level numbers
-    levelCounts: {}, // Object mapping level -> count
+    levelCounts: {}, // Object mapping level -> count of reviews available now
+    // The menu and its level <select>. Kept even while Turbo has detached the
+    // menu, so the same one is put back instead of a second being built.
+    menuContainer: null,
     dropdown: null,
+    // Interval id while the menu is waiting for the page header to appear
+    menuInsertTimer: null,
     initialized: false,
-    // Track levels with items in current queue (updated on each filter call)
-    currentQueueLevels: new Set(),
+    // Per-level item counts of the current queue (updated on each filter call)
     currentQueueLevelCounts: {},
     // Levels finished this session. The queue we are handed keeps listing
     // subjects the user has already answered (the same staleness that used to
@@ -277,9 +280,9 @@
     scrollWatchAttached: false,
     // Track if user intentionally clicked home button
     userClickedHome: false,
-    // Avoid registering multiple filters on turbo navigation
-    queueFilterOwner: null,
-    queueFilterRegistered: false
+    // The wkQueue our filter is registered with, so Turbo navigation does not
+    // register it twice
+    queueFilterOwner: null
   };
 
   // ============================================
@@ -316,20 +319,20 @@
   // ============================================
 
   /**
-   * Load all items from WaniKani and build the level mapping
-   * @returns {Promise<Object>} Object with level counts
+   * Load all items from WaniKani and build the level mapping and the
+   * per-level count of reviews available now.
+   *
+   * Session statistics are deliberately not reset here: cleanupUI already does
+   * that when the user leaves the review page, and by the time this resolves
+   * on a Turbo-navigated session the Queue Manipulator may already have run
+   * our filter (it applies it during turbo:before-render) and recorded this
+   * session's subjects.
+   * @returns {Promise<void>}
    */
   function loadItemDataWithLevels() {
     state.subjectLevelMap = {};
     state.subjectSrsMap = {};
-    state.availableLevels = [];
     state.levelCounts = {};
-    // Start the session's statistics tracking from a clean slate
-    state.sessionLevelSubjects = {};
-    state.completedLevelSubjects = {};
-    state.reconciledBaseByLevel = {};
-    state.nativeCompletedAtReconcile = null;
-    state.exhaustedLevels = new Set();
 
     const config = {
       wk_items: {
@@ -343,15 +346,10 @@
     return wkof.ItemData.get_items(config)
       .then(items => {
         buildSubjectLevelMap(items);
-        const counts = extractAvailableLevels(items);
-        state.levelCounts = counts; // Store globally
-        return counts;
+        state.levelCounts = countAvailableReviewsByLevel(items);
       })
-      .catch(error => {
-        // Swallow error logging to keep console clean.
+      .catch(() => {
         alert('Level Filter: Failed to load level data. The filter will not work this session.');
-        // Fallback: return empty counts
-        return {};
       });
   }
 
@@ -360,8 +358,6 @@
    * @param {Array} items - Items from ItemData
    */
   function buildSubjectLevelMap(items) {
-    state.subjectLevelMap = {};
-    state.subjectSrsMap = {};
     items.forEach(item => {
       if (!item || !item.data || !Number.isFinite(item.data.level)) {
         return;
@@ -377,11 +373,11 @@
   }
 
   /**
-   * Extract levels with available reviews and count items per level
+   * Count the items per level that are available for review right now
    * @param {Array} items - Items from ItemData
    * @returns {Object} Object mapping level -> count of available items
    */
-  function extractAvailableLevels(items) {
+  function countAvailableReviewsByLevel(items) {
     const levelCounts = {};
     const now = new Date();
 
@@ -410,11 +406,6 @@
         }
       }
     });
-
-    // Convert to sorted array of levels
-    state.availableLevels = Object.keys(levelCounts)
-      .map(Number)
-      .sort((a, b) => a - b);
 
     return levelCounts;
   }
@@ -454,15 +445,14 @@
   }
 
   /**
-   * Create the container for the dropdown UI
+   * Create the container for the dropdown UI. Its positioning is applied when
+   * it is placed (see placeMenuIn).
    * @param {HTMLSelectElement} dropdown - The dropdown to insert
-   * @param {string} positionCss - Positioning CSS for the container
    * @returns {HTMLDivElement} The container element
    */
-  function createDropdownContainer(dropdown, positionCss) {
+  function createDropdownContainer(dropdown) {
     const container = createElement('div', {
-      id: UI_IDS.container,
-      cssText: STYLES.containerBase + positionCss
+      id: UI_IDS.container
     });
 
     const label = createElement('label', {
@@ -498,13 +488,20 @@
       // Remove empty queue message and class
       clearEmptyQueueUI();
 
-      // Re-run the filter (and re-sort) by refreshing the queue
-      if (window.wkQueue && window.wkQueue.refresh) {
-        window.wkQueue.refresh();
-      }
+      // Re-run the filter (and re-sort)
+      refreshQueue();
     });
 
     return button;
+  }
+
+  /**
+   * Ask the Queue Manipulator to rebuild the queue, which re-runs our filter.
+   */
+  function refreshQueue() {
+    if (window.wkQueue && window.wkQueue.refresh) {
+      window.wkQueue.refresh();
+    }
   }
 
   /**
@@ -545,34 +542,7 @@
     dropdown.id = UI_IDS.dropdown;
     dropdown.setAttribute('aria-label', 'Filter by level');
 
-    // Add "All Levels" option with total count
-    const totalCount = Object.values(counts).reduce((sum, count) => sum + count, 0);
-    const allOption = document.createElement('option');
-    allOption.value = 'all';
-    allOption.textContent = `All Levels (${totalCount})`;
-    dropdown.appendChild(allOption);
-
-    // Add individual level options with counts
-    // Only show levels that have items available
-    const levelsToShow = state.availableLevels.length > 0
-      ? state.availableLevels
-      : Object.keys(counts).map(Number).sort((a, b) => a - b);
-
-    levelsToShow.forEach(level => {
-      const count = counts[level] || 0;
-      if (count > 0) {
-        const option = document.createElement('option');
-        option.value = level;
-        option.textContent = `Level ${level} (${count})`;
-        dropdown.appendChild(option);
-      }
-    });
-
-    // Restore saved selection
-    const savedLevel = getSelectedLevel();
-    if (savedLevel) {
-      dropdown.value = savedLevel;
-    }
+    renderLevelOptions(dropdown, counts);
 
     // Save selection on change
     dropdown.addEventListener('change', (e) => {
@@ -581,13 +551,46 @@
       // Remove empty queue message and class
       clearEmptyQueueUI();
 
-      // Trigger queue refresh if wkQueue is available
-      if (window.wkQueue && window.wkQueue.refresh) {
-        window.wkQueue.refresh();
-      }
+      refreshQueue();
     });
 
     return dropdown;
+  }
+
+  /**
+   * Fill the dropdown with "All Levels" plus one option per level that has
+   * items, and select the saved level.
+   *
+   * The saved level is what the filter actually uses, so it is always shown -
+   * as "Level N (0)" if nothing is left for it - rather than letting the
+   * <select> silently fall back to "All Levels" while the queue is still
+   * filtered. That fallback also left the "No Items Available" state stuck:
+   * the message asks the user to pick "All Levels", but picking the option
+   * that is already shown fires no change event.
+   * @param {HTMLSelectElement} dropdown - The dropdown to fill
+   * @param {Object} counts - Object mapping level -> count
+   */
+  function renderLevelOptions(dropdown, counts) {
+    const levels = Object.keys(counts)
+      .map(Number)
+      .filter(level => counts[level] > 0);
+    const selectedLevelNum = getSelectedLevelNumber();
+    if (selectedLevelNum !== null && !levels.includes(selectedLevelNum)) {
+      levels.push(selectedLevelNum);
+    }
+    levels.sort((a, b) => a - b);
+
+    const totalCount = Object.values(counts).reduce((sum, count) => sum + count, 0);
+    const options = [createElement('option', { text: `All Levels (${totalCount})`, attrs: { value: 'all' } })];
+    for (const level of levels) {
+      options.push(createElement('option', {
+        text: `Level ${level} (${counts[level] || 0})`,
+        attrs: { value: String(level) }
+      }));
+    }
+
+    dropdown.replaceChildren(...options);
+    dropdown.value = selectedLevelNum === null ? 'all' : String(selectedLevelNum);
   }
 
   /**
@@ -595,43 +598,8 @@
    * Called after filtering to reflect actual remaining items
    */
   function updateDropdownOptions() {
-    if (!state.dropdown) return;
-
-    const counts = selectableQueueLevelCounts();
-    const currentValue = state.dropdown.value;
-
-    // Clear existing options
-    state.dropdown.innerHTML = '';
-
-    // Add "All Levels" option with total count
-    const totalCount = Object.values(counts).reduce((sum, count) => sum + count, 0);
-    const allOption = document.createElement('option');
-    allOption.value = 'all';
-    allOption.textContent = `All Levels (${totalCount})`;
-    state.dropdown.appendChild(allOption);
-
-    // Add individual level options with counts (sorted)
-    const sortedLevels = Object.keys(counts)
-      .map(Number)
-      .filter(level => counts[level] > 0)
-      .sort((a, b) => a - b);
-
-    sortedLevels.forEach(level => {
-      const count = counts[level];
-      const option = document.createElement('option');
-      option.value = level;
-      option.textContent = `Level ${level} (${count})`;
-      state.dropdown.appendChild(option);
-    });
-
-    // Restore selection if it still exists, otherwise keep current
-    const parsedValue = Number.parseInt(currentValue, 10);
-    if (currentValue === 'all' || (Number.isFinite(parsedValue) && counts[parsedValue] > 0)) {
-      state.dropdown.value = currentValue;
-    } else {
-      // Current level no longer has items, this shouldn't happen
-      // as we switch levels before this, but just in case
-      state.dropdown.value = 'all';
+    if (state.dropdown) {
+      renderLevelOptions(state.dropdown, selectableQueueLevelCounts());
     }
   }
 
@@ -687,13 +655,28 @@
    * @param {HTMLDivElement} container - The menu container to place
    */
   function placeMenuIn(parent, container) {
+    // Only one element is ever patched: undo the previous patch when the menu
+    // moves elsewhere, or that element would keep position:relative for good.
+    if (state.patchedScrollContainer !== parent) {
+      restorePatchedScrollContainer();
+    }
     if (parent !== document.body && window.getComputedStyle(parent).position === 'static') {
       parent.style.position = 'relative';
-      // Remember the patch so cleanupUI can put WaniKani's DOM back.
+      // Remember the patch so it can be undone and WaniKani's DOM put back.
       state.patchedScrollContainer = parent;
     }
     container.style.cssText = STYLES.containerBase + STYLES.containerAbsolute;
     parent.appendChild(container);
+  }
+
+  /**
+   * Undo the position:relative that placeMenuIn forced onto an element.
+   */
+  function restorePatchedScrollContainer() {
+    if (state.patchedScrollContainer) {
+      state.patchedScrollContainer.style.position = '';
+      state.patchedScrollContainer = null;
+    }
   }
 
   /**
@@ -702,16 +685,24 @@
    * a scroll event tells us which one *does*, whatever WaniKani's layout is
    * doing. The listener is capturing because scroll events on elements do not
    * bubble, and it stays attached so a later layout change (a Turbo render
-   * swapping the quiz subtree) is picked up too.
-   * @param {HTMLDivElement} container - The menu container to keep anchored
+   * swapping the quiz subtree) is picked up too. It is registered once for the
+   * page's lifetime, so it reads the current menu from state rather than
+   * holding on to the first one it was given: that one may since have been
+   * replaced, or removed because the user left the review page.
    */
-  function watchForScrollContainer(container) {
+  function watchForScrollContainer() {
     if (state.scrollWatchAttached) {
       return;
     }
     state.scrollWatchAttached = true;
 
     document.addEventListener('scroll', (event) => {
+      const container = state.menuContainer;
+      // No menu (not on a review page), or it has not been placed yet, or the
+      // empty-queue state has parked it on <body> on purpose.
+      if (!container || state.menuInsertTimer !== null || state.emptyQueueLayout) {
+        return;
+      }
       const target = event.target;
       // The document/window scrolling means body-anchored positioning is
       // already correct - an absolute menu on <body> scrolls with the page.
@@ -719,9 +710,8 @@
           target === document.body || target.nodeType !== 1) {
         return;
       }
-      // Already anchored correctly, or the menu is not in the DOM right now
-      // (empty-queue state parks it on <body> on purpose).
-      if (target === container.parentElement || state.emptyQueueLayout) {
+      // Already anchored correctly
+      if (target === container.parentElement) {
         return;
       }
       placeMenuIn(target, container);
@@ -740,7 +730,7 @@
                             findScrollContainer(document.querySelector('.quiz'));
 
     placeMenuIn(scrollContainer || document.body, container);
-    watchForScrollContainer(container);
+    watchForScrollContainer();
   }
 
   /**
@@ -751,7 +741,7 @@
    * fixed positioning is right.
    */
   function enterEmptyQueueLayout() {
-    const container = document.getElementById(UI_IDS.container);
+    const container = state.menuContainer;
     if (!container || state.emptyQueueLayout) {
       return;
     }
@@ -771,7 +761,7 @@
     }
     state.emptyQueueLayout = false;
 
-    const container = document.getElementById(UI_IDS.container);
+    const container = state.menuContainer;
     const parent = state.menuParentBeforeEmptyQueue;
     state.menuParentBeforeEmptyQueue = null;
     if (!container) {
@@ -782,48 +772,70 @@
   }
 
   /**
-   * Insert the dropdown into the review page header
-   * @param {HTMLSelectElement} dropdown - The dropdown to insert
+   * Anchor the menu next to the page header if the header is there yet.
+   * @param {HTMLDivElement} container - The menu container to place
+   * @returns {boolean} True if the header was found and the menu placed
    */
-  function insertDropdownIntoPage(dropdown) {
+  function tryAnchorMenuNearHeader(container) {
+    // Look for the home button or header area
+    const homeButton = document.querySelector('.wk-icon--home') ||
+                      document.querySelector('[href="/"]');
+    const header = homeButton ? homeButton.closest('header') : document.querySelector('header');
+    if (!homeButton && !header) {
+      return false;
+    }
+    // Anchor inside the page's scroll container (not the sticky header) so
+    // the menu stays at its starting position and scrolls away with the
+    // content instead of floating as you scroll down.
+    anchorMenuToScroll(container, header || homeButton);
+    return true;
+  }
+
+  /**
+   * Stop waiting for the page header, if we were.
+   */
+  function stopMenuInsertTimer() {
+    if (state.menuInsertTimer !== null) {
+      clearInterval(state.menuInsertTimer);
+      state.menuInsertTimer = null;
+    }
+  }
+
+  /**
+   * Insert the menu into the review page: right away if the header is already
+   * there, otherwise once it appears (or, after HEADER_TIMEOUT, at the top-left
+   * corner, still anchored to the scroll container where possible).
+   * @param {HTMLDivElement} container - The menu container to insert
+   */
+  function insertMenuIntoPage(container) {
+    stopMenuInsertTimer();
+    if (tryAnchorMenuNearHeader(container)) {
+      return;
+    }
+
     let attempts = 0;
     const maxAttempts = HEADER_TIMEOUT / HEADER_CHECK_INTERVAL;
-
-    const waitForHeader = setInterval(() => {
+    state.menuInsertTimer = setInterval(() => {
       attempts++;
-
-      // Look for the home button or header area
-      const homeButton = document.querySelector('.wk-icon--home') ||
-                        document.querySelector('[href="/"]');
-      const header = homeButton ? homeButton.closest('header') : document.querySelector('header');
-
-      if (homeButton || header) {
-        clearInterval(waitForHeader);
-
-        // Anchor inside the page's scroll container (not the sticky header) so
-        // the menu stays at its starting position and scrolls away with the
-        // content instead of floating as you scroll down.
-        const container = createDropdownContainer(dropdown, STYLES.containerAbsolute);
-        anchorMenuToScroll(container, header || homeButton);
-
+      if (tryAnchorMenuNearHeader(container)) {
+        stopMenuInsertTimer();
       } else if (attempts >= maxAttempts) {
-        clearInterval(waitForHeader);
-
-        // Fallback: insert at top-left corner, still anchored to the scroll
-        // container where possible so it scrolls with the page.
-        if (document.body) {
-          const container = createDropdownContainer(dropdown, STYLES.containerAbsolute);
-          anchorMenuToScroll(container, null);
-        }
+        stopMenuInsertTimer();
+        anchorMenuToScroll(container, null);
       }
     }, HEADER_CHECK_INTERVAL);
   }
 
   /**
-   * Setup the UI by creating and inserting the dropdown
+   * Setup the UI by creating and inserting the dropdown. Builds the menu only
+   * once per review page: called again (on every queue manipulation), it just
+   * puts the existing menu back if Turbo replaced the subtree that held it.
    */
   function setupUI() {
-    if (document.getElementById(UI_IDS.container)) {
+    if (state.menuContainer) {
+      if (!state.menuContainer.isConnected && state.menuInsertTimer === null) {
+        insertMenuIntoPage(state.menuContainer);
+      }
       return;
     }
 
@@ -836,7 +848,8 @@
     }
 
     state.dropdown = createLevelDropdown(counts);
-    insertDropdownIntoPage(state.dropdown);
+    state.menuContainer = createDropdownContainer(state.dropdown);
+    insertMenuIntoPage(state.menuContainer);
   }
 
   // ============================================
@@ -847,22 +860,25 @@
    * Setup queue manipulation using wkQueue
    */
   function setupQueueFilter() {
-    if (!window.wkQueue || !window.wkQueue.addTotalChange) {
+    const wkQueue = window.wkQueue;
+    if (!wkQueue || !wkQueue.addTotalChange || state.queueFilterOwner === wkQueue) {
       return;
     }
 
-    if (state.queueFilterOwner === window.wkQueue && state.queueFilterRegistered) {
-      return;
-    }
-
-    // Register our filter callback
-    window.wkQueue.addTotalChange(filterQueueByLevel, {
+    // Register for reviews and extra study only. Without a page selector the
+    // Queue Manipulator also runs total-change callbacks on lesson queues, so
+    // once a review session had registered the filter, starting lessons
+    // filtered the lesson batch by the review level and the auto-switch
+    // overwrote the saved level.
+    const registrar = typeof wkQueue.on === 'function'
+      ? wkQueue.on('review', 'extraStudy')
+      : wkQueue;
+    registrar.addTotalChange(filterQueueByLevel, {
       openFramework: true,
       openFrameworkGetItemsConfig: 'assignments'
     });
 
-    state.queueFilterOwner = window.wkQueue;
-    state.queueFilterRegistered = true;
+    state.queueFilterOwner = wkQueue;
   }
 
   /**
@@ -870,6 +886,11 @@
    * This function is called by wkQueue whenever the queue changes
    */
   function filterQueueByLevel(queue) {
+    // The Queue Manipulator also treats recent-mistakes quizzes as extra study.
+    // The menu is only offered on isReviewPage() pages, so leave others alone.
+    if (!isReviewPage()) {
+      return queue;
+    }
     // Selection decides which items stay; sorting is applied once, uniformly.
     return sortQueueBySrs(selectQueueForLevel(queue));
   }
@@ -881,128 +902,115 @@
    * @returns {Array} The queue items to review
    */
   function selectQueueForLevel(queue) {
-    const selectedLevel = getSelectedLevel();
-
     // Remove empty queue styling first
     clearEmptyQueueUI();
 
-    // Track what levels are available in the current queue, and remember every
-    // subject we have ever seen so the statistics can work out each level's
-    // session total (see SECTION 10.5).
-    state.currentQueueLevels.clear();
-    state.currentQueueLevelCounts = {};
+    const itemsByLevel = trackQueueLevels(queue);
+
+    // Ensure the menu exists. It lives inside the quiz subtree, which Turbo can
+    // replace wholesale and take the menu with it; setupUI puts it back.
+    setupUI();
+
+    const selection = pickItemsForSelectedLevel(queue, itemsByLevel);
+
+    // Refresh the dropdown last, so it shows the level actually being filtered
+    // (the pick above may have just auto-switched it).
+    updateDropdownOptions();
+
+    return selection;
+  }
+
+  /**
+   * Group the queue by level, record the per-level counts, and remember every
+   * subject we have ever seen so the statistics can work out each level's
+   * session total (see SECTION 10.5).
+   * @param {Array} queue - The current review queue
+   * @returns {Map<number, Array>} Level -> that level's queue items, in queue order
+   */
+  function trackQueueLevels(queue) {
+    const itemsByLevel = new Map();
     const idsStillQueued = new Set();
     for (const queueItem of queue) {
       const itemLevel = getQueueItemLevel(queueItem);
-      if (itemLevel !== null) {
-        state.currentQueueLevels.add(itemLevel);
-        state.currentQueueLevelCounts[itemLevel] = (state.currentQueueLevelCounts[itemLevel] || 0) + 1;
-        const subjectId = recordSessionSubject(itemLevel, queueItem);
-        if (subjectId !== null) {
-          idsStillQueued.add(subjectId);
-        }
+      if (itemLevel === null) {
+        continue;
+      }
+      if (!itemsByLevel.has(itemLevel)) {
+        itemsByLevel.set(itemLevel, []);
+      }
+      itemsByLevel.get(itemLevel).push(queueItem);
+      const subjectId = recordSessionSubject(itemLevel, queueItem);
+      if (subjectId !== null) {
+        idsStillQueued.add(subjectId);
       }
     }
     reconcileCompletedSubjects(idsStillQueued);
 
-    // Ensure UI exists and update dropdown to reflect current queue state. The
-    // menu now lives inside the quiz subtree, which Turbo can replace wholesale
-    // and take the menu with it, so rebuild whenever it has left the document
-    // rather than trusting the state reference to still be attached.
-    if (!state.dropdown || !document.getElementById(UI_IDS.container)) {
-      state.dropdown = null;
-      setupUI();
+    state.currentQueueLevelCounts = {};
+    for (const [level, items] of itemsByLevel) {
+      state.currentQueueLevelCounts[level] = items.length;
     }
-    updateDropdownOptions();
-
-    // If "all" or no selection, return the full queue
-    if (!selectedLevel || selectedLevel === 'all') {
-      return queue;
-    }
-
-    const selectedLevelNum = Number.parseInt(selectedLevel, 10);
-    if (!Number.isFinite(selectedLevelNum)) {
-      return queue;
-    }
-
-    // Filter queue items based on level
-    const filteredQueue = queue.filter(queueItem => {
-      const itemLevel = getQueueItemLevel(queueItem);
-      return itemLevel === selectedLevelNum;
-    });
-
-    // If no items match, find the closest level with items in the current queue
-    if (filteredQueue.length === 0) {
-      // The queue holds nothing for this level, so it is done - but only trust
-      // that if we recognised levels at all. Before the item data loads every
-      // item's level is unknown, which would otherwise look like every level
-      // being finished at once.
-      if (state.currentQueueLevels.size > 0) {
-        markLevelExhausted(selectedLevelNum);
-      }
-
-      const closestLevel = findClosestLevelWithItems(queue, selectedLevelNum);
-
-      if (closestLevel !== null) {
-        // Filter for the new level
-        const newLevelQueue = queue.filter(queueItem => {
-          const itemLevel = getQueueItemLevel(queueItem);
-          return itemLevel === closestLevel;
-        });
-
-        // Show notification to user with accurate count
-        showLevelSwitchNotification(selectedLevelNum, closestLevel, newLevelQueue.length);
-
-        // Update the saved level
-        saveSelectedLevel(closestLevel.toString());
-
-        // Update the dropdown UI
-        if (state.dropdown) {
-          state.dropdown.value = closestLevel.toString();
-        }
-
-        return newLevelQueue;
-      }
-
-      // No levels have items at all - show message. Move the menu out of the
-      // quiz subtree first, since the class about to be added hides it.
-      enterEmptyQueueLayout();
-      document.body.classList.add(EMPTY_QUEUE_CLASS);
-      showNoItemsMessage();
-      return queue; // Return original queue to prevent redirect
-    }
-
-    return filteredQueue;
+    return itemsByLevel;
   }
 
   /**
-   * Find the closest level that has available items in the current queue
+   * Choose the queue items for the selected level, auto-switching to the
+   * closest level with work left when the selected one has none, or showing
+   * the empty-queue message when no level does.
    * @param {Array} queue - The current review queue
-   * @param {number} targetLevel - The level to find closest match for
-   * @returns {number|null} Closest level with items, or null if none
+   * @param {Map<number, Array>} itemsByLevel - The queue grouped by level
+   * @returns {Array} The queue items to review
    */
-  function findClosestLevelWithItems(queue, targetLevel) {
-    // Build a set of levels that actually have items left to do. A level the
-    // user has already finished still appears in the queue (see
+  function pickItemsForSelectedLevel(queue, itemsByLevel) {
+    const selectedLevel = getSelectedLevelNumber();
+    if (selectedLevel === null) {
+      return queue; // "All Levels"
+    }
+
+    const levelItems = itemsByLevel.get(selectedLevel);
+    if (levelItems) {
+      return levelItems;
+    }
+
+    // The queue holds nothing for this level, so it is done - but only trust
+    // that if we recognised levels at all. Before the item data loads every
+    // item's level is unknown, which would otherwise look like every level
+    // being finished at once.
+    if (itemsByLevel.size > 0) {
+      markLevelExhausted(selectedLevel);
+    }
+
+    // A level the user has already finished still appears in the queue (see
     // state.exhaustedLevels), so it must be excluded or we would hand the user
     // straight back to a level they just cleared.
-    const levelsWithItems = new Set();
-    for (const queueItem of queue) {
-      const itemLevel = getQueueItemLevel(queueItem);
-      if (itemLevel !== null && itemLevel !== targetLevel && !isLevelExhausted(itemLevel)) {
-        levelsWithItems.add(itemLevel);
-      }
+    const candidates = [...itemsByLevel.keys()].filter(level => !isLevelExhausted(level));
+    const closestLevel = findClosestLevel(candidates, selectedLevel);
+
+    if (closestLevel !== null) {
+      const newLevelQueue = itemsByLevel.get(closestLevel);
+      switchToLevel(selectedLevel, closestLevel, newLevelQueue.length);
+      return newLevelQueue;
     }
 
-    if (levelsWithItems.size === 0) {
-      return null;
-    }
+    // No levels have items at all - show message. Move the menu out of the
+    // quiz subtree first, since the class about to be added hides it.
+    enterEmptyQueueLayout();
+    document.body.classList.add(EMPTY_QUEUE_CLASS);
+    showNoItemsMessage();
+    return queue; // Return original queue to prevent redirect
+  }
 
-    // Find the level with minimum distance
+  /**
+   * Find the level closest to a target, preferring the lower one on a tie
+   * @param {Iterable<number>} levels - Candidate levels
+   * @param {number} targetLevel - The level to find closest match for
+   * @returns {number|null} Closest level, or null if there are no candidates
+   */
+  function findClosestLevel(levels, targetLevel) {
     let closestLevel = null;
     let minDistance = Infinity;
 
-    for (const level of levelsWithItems) {
+    for (const level of levels) {
       const distance = Math.abs(level - targetLevel);
 
       // If distance is smaller, or same distance but lower level (prefer lower)
@@ -1013,6 +1021,18 @@
     }
 
     return closestLevel;
+  }
+
+  /**
+   * Make another level the selected one and tell the user. The caller decides
+   * how the queue gets rebuilt for it.
+   * @param {number} fromLevel - The level that ran out
+   * @param {number} toLevel - The level to switch to
+   * @param {number} itemCount - Number of items in the new level
+   */
+  function switchToLevel(fromLevel, toLevel, itemCount) {
+    saveSelectedLevel(String(toLevel));
+    showLevelSwitchNotification(fromLevel, toLevel, itemCount);
   }
 
   // ============================================
@@ -1196,6 +1216,22 @@
   }
 
   /**
+   * Whether a URL points at the dashboard (WaniKani's home page). Compared by
+   * path, so other pages whose URL merely ends in "/" are not mistaken for it.
+   * @param {string|URL} url - The URL being visited
+   * @returns {boolean} True for "/" and "/dashboard"
+   */
+  function isHomeUrl(url) {
+    let path;
+    try {
+      path = new URL(url, window.location.href).pathname;
+    } catch (error) {
+      return false;
+    }
+    return path === '/' || /^\/dashboard(\/|$)/.test(path);
+  }
+
+  /**
    * Setup interceptor to prevent redirect when switching levels
    * This catches the redirect that wkQueue/WaniKani triggers when queue is empty
    */
@@ -1205,13 +1241,7 @@
       if (!isReviewPage()) return;
 
       // Check if navigating to dashboard/home
-      const targetUrl = event.detail.url;
-      const isHomeRedirect = targetUrl.endsWith('/') ||
-                             targetUrl.includes('/dashboard') ||
-                             targetUrl.match(/wanikani\.com\/?$/) ||
-                             targetUrl.match(/wanikani\.com\/dashboard/);
-
-      if (!isHomeRedirect) return;
+      if (!isHomeUrl(event.detail.url)) return;
 
       // If user clicked home button, allow navigation
       if (state.userClickedHome) {
@@ -1220,54 +1250,29 @@
       }
 
       // Check if we have a level filter active
-      const selectedLevel = getSelectedLevel();
-      if (!selectedLevel || selectedLevel === 'all') return;
-
-      const selectedLevelNum = Number.parseInt(selectedLevel, 10);
-      if (!Number.isFinite(selectedLevelNum)) return;
+      const selectedLevelNum = getSelectedLevelNumber();
+      if (selectedLevelNum === null) return;
 
       // WaniKani is trying to end the session, which means the selected level
       // has genuinely run out - the most reliable "level finished" signal we
       // get, since the queue itself keeps listing answered subjects.
       markLevelExhausted(selectedLevelNum);
 
-      // Check which other levels still have work left
-      const otherLevels = [...state.currentQueueLevels]
-        .filter(l => l !== selectedLevelNum && !isLevelExhausted(l));
+      // Find the closest other level that still has work left
+      const otherLevels = Object.keys(state.currentQueueLevelCounts)
+        .map(Number)
+        .filter(level => !isLevelExhausted(level));
+      const closestLevel = findClosestLevel(otherLevels, selectedLevelNum);
 
-      if (otherLevels.length === 0) return; // Nothing left anywhere, allow redirect
+      if (closestLevel === null) return; // Nothing left anywhere, allow redirect
 
-      // Find closest level
-      let closestLevel = null;
-      let minDistance = Infinity;
+      // Prevent the redirect and switch to the new level
+      event.preventDefault();
+      switchToLevel(selectedLevelNum, closestLevel, state.currentQueueLevelCounts[closestLevel] || 0);
+      updateDropdownOptions();
 
-      for (const level of otherLevels) {
-        const distance = Math.abs(level - selectedLevelNum);
-        if (distance < minDistance || (distance === minDistance && level < closestLevel)) {
-          minDistance = distance;
-          closestLevel = level;
-        }
-      }
-
-      if (closestLevel !== null) {
-        // Prevent the redirect
-        event.preventDefault();
-
-        // Switch to the new level
-        saveSelectedLevel(closestLevel.toString());
-        if (state.dropdown) {
-          state.dropdown.value = closestLevel.toString();
-        }
-
-        // Show notification
-        const itemCount = state.currentQueueLevelCounts[closestLevel] || 0;
-        showLevelSwitchNotification(selectedLevelNum, closestLevel, itemCount);
-
-        // Refresh the queue to load the new level's items
-        if (window.wkQueue && window.wkQueue.refresh) {
-          window.wkQueue.refresh();
-        }
-      }
+      // Refresh the queue to load the new level's items
+      refreshQueue();
     }, true); // Use capture phase to intercept before other handlers
   }
 
@@ -1487,7 +1492,9 @@
    * as finished forever and under-report "to go" for the rest of the session.
    * Rebuilding also absorbs items dropped rather than answered (e.g. during
    * wrap-up), so "to go" can still reach 0. Between manipulations - which are
-   * infrequent - didCompleteSubject tops the set up via markSubjectCompleted.
+   * infrequent - didCompleteSubject tops the set up via markSubjectCompleted,
+   * and WaniKani's own completed counter is measured from the baseline taken
+   * here (see completedSinceReconcile).
    * @param {Set} idsStillQueued - Subject ids present in the current queue
    */
   function reconcileCompletedSubjects(idsStillQueued) {
@@ -1684,11 +1691,13 @@
 
   /**
    * Register the quiz lifecycle listeners that keep the per-level statistics in
-   * sync and re-assert them after WaniKani recomputes them. Only
-   * didCompleteSubject feeds the counts, and only additively on top of the
-   * queue-reconciled set, so an event WaniKani renames or stops firing costs
-   * freshness between manipulations rather than the counts themselves. Syncing
-   * more often than needed is harmless because it rewrites the same value.
+   * sync and re-assert them after WaniKani recomputes them. Of these events
+   * only didCompleteSubject feeds the counts (the other live signal, WaniKani's
+   * completed counter, is read at sync time), and only additively on top of
+   * the queue-reconciled set, so an event WaniKani renames or stops firing
+   * costs freshness between manipulations rather than the counts themselves.
+   * Syncing more often than needed is harmless because it rewrites the same
+   * value.
    */
   function setupQuizStatisticsTracking() {
     if (state.statsListenersRegistered) {
@@ -1745,14 +1754,14 @@
         // Load all items and build level map
         return loadItemDataWithLevels();
       })
-      .then((levels) => {
+      .then(() => {
         // Setup queue filter using wkQueue
         setupQueueFilter();
 
         // Create and insert UI
         setupUI();
       })
-      .catch(error => {
+      .catch(() => {
         state.initialized = false; // Allow retry on error
       });
   }
@@ -1778,8 +1787,16 @@
    * Clean up the filter UI when leaving review page
    */
   function cleanupUI() {
-    // Remove the dropdown container
-    const container = document.getElementById(UI_IDS.container);
+    // Stop waiting for the header, so a pending insert cannot put the menu on
+    // whatever page we are on now
+    stopMenuInsertTimer();
+
+    // Remove the dropdown container and drop the references, so the next
+    // review page builds a fresh menu. Done before clearEmptyQueueUI so leaving
+    // the empty-queue layout has no menu to put back.
+    const container = state.menuContainer;
+    state.menuContainer = null;
+    state.dropdown = null;
     if (container) {
       container.remove();
     }
@@ -1788,16 +1805,17 @@
     clearEmptyQueueUI();
 
     // Undo the position:relative we forced onto WaniKani's scroll container
-    if (state.patchedScrollContainer) {
-      state.patchedScrollContainer.style.position = '';
-      state.patchedScrollContainer = null;
-    }
+    restorePatchedScrollContainer();
 
-    // Reset dropdown reference
-    state.dropdown = null;
+    resetSessionTracking();
+  }
 
-    // Drop the session's statistics tracking so it can't leak into the next
-    // review session (the window listeners outlive a single session).
+  /**
+   * Drop the session's queue and statistics tracking so it can't leak into the
+   * next review session (the window listeners outlive a single session).
+   */
+  function resetSessionTracking() {
+    state.currentQueueLevelCounts = {};
     state.sessionLevelSubjects = {};
     state.completedLevelSubjects = {};
     state.reconciledBaseByLevel = {};
@@ -1812,8 +1830,6 @@
   // Initial load
   if (isReviewPage()) {
     initializeLevelFilter();
-  } else {
-    cleanupUI(); // Clean up any leftover UI from previous session
   }
 
   // Handle turbo page transitions
