@@ -1,17 +1,18 @@
 # WaniKani Level Filter
 
-A userscript that allows you to filter WaniKani reviews by level during active review sessions. Select a specific level from a dropdown menu, and only review items from that level while other items are automatically skipped.
+A userscript that allows you to filter WaniKani reviews by level during active review sessions. Select a specific level from a dropdown menu, and only review items from that level; items from other levels are held back until you pick their level or "All Levels".
 
 ## Features
 
 - **Real-time filtering** during active review sessions
-- **Simple dropdown UI** at the top of the review page
-- **SRS sorting** - items are sorted by SRS stage, highest first by default, with a toggle button that cycles through descending (`SRS ↓`), ascending (`SRS ↑`), and no sorting (`SRS —`, the original random order)
+- **Simple dropdown UI** at the top-left of the review page
+- **SRS sorting** - items are sorted by SRS stage (as WaniKani reports it for the session), highest first by default, with a toggle button that cycles through descending (`SRS ↓`), ascending (`SRS ↑`), and no sorting (`SRS —`, the original random order)
 - **Level persistence** - your selection and sort direction are saved across sessions
-- **Accurate quiz statistics** - the review header's "completed" / "to go" counts and progress bar reflect the selected level instead of the whole session
-- **Smart queue management** - skipped items are deferred to the end of the queue
-- **Empty queue detection** - warns you if few/no items from the selected level are available
-- **Graceful error handling** - continues working even if data loading fails
+- **Accurate quiz statistics** - the review header's "to go" count and progress bar reflect the selected level; "completed" stays the session-wide total
+- **Automatic level switching** - when the selected level runs out, the filter moves to the closest level that still has reviews (preferring the lower one on a tie)
+- **No repeats** - changing the level or sort mode mid-session never brings back items you have already answered
+- **Empty queue detection** - shows a message if no items from the selected level are available
+- **Safe failure** - if WaniKani's item data cannot be loaded, the filter tells you and stays out of the way for that session
 
 ## Prerequisites
 
@@ -37,19 +38,37 @@ Alternative: Copy the contents of `wanikani-level-filter.user.js` and create a n
 
 ## Usage
 
-1. Navigate to a WaniKani review session: https://www.wanikani.com/review
-2. Look for the **"Filter by Level:"** dropdown at the top of the page
+1. Navigate to a WaniKani review session: https://www.wanikani.com/subjects/review (extra study sessions work too)
+2. Look for the **"Level:"** dropdown at the top-left of the page
 3. Select a level from the dropdown (or choose "All Levels" to disable filtering)
-4. Start your reviews - items from other levels will be automatically skipped
+4. Start your reviews - only items from the selected level will come up
 5. Use the **SRS toggle** next to the dropdown to cycle the sort mode: highest-first (`SRS ↓`, the default) → lowest-first (`SRS ↑`) → no sorting (`SRS —`, original random order)
 6. Your selection and sort direction are saved and will persist across review sessions
 
 ### How It Works
 
-- When you select a specific level, the script monitors each review item as it appears
-- If an item is not from the selected level, it's automatically moved to the end of your review queue
-- This allows you to focus on reviewing items from a specific level without interruption
-- Items from other levels are not removed - they're just deferred for later
+- The script uses the WaniKani Queue Manipulator (loaded automatically) to rebuild the review queue whenever you change the level or sort mode
+- When a specific level is selected, only that level's items are kept in the active queue
+- Items from other levels are not removed from WaniKani - they come back as soon as you pick their level or "All Levels"
+- When the selected level has nothing left, the script switches to the closest level that still has reviews and shows a short notification
+- Items you have already answered are left out whenever the queue is rebuilt (WaniKani no longer announces finished items, so the script works this out from its live quiz queue, checked against the "completed" counter)
+- Only review and extra study sessions are filtered; lessons are never touched
+
+## Development
+
+The tests load the script into a stand-in WaniKani review page in headless Chromium, with fake versions of WKOF, the Queue Manipulator and Turbo navigation. They need Node.js 20 or newer.
+
+```bash
+npm install
+```
+
+```bash
+npx playwright install chromium
+```
+
+```bash
+npm test
+```
 
 ## License
 

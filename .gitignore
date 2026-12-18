@@ -1,3 +1,6 @@
 # Dot files and folders
 .*
 !.gitignore
+
+# Dependencies
+node_modules/
