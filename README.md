@@ -6,12 +6,13 @@ A userscript that allows you to filter WaniKani reviews by level during active r
 
 - **Real-time filtering** during active review sessions
 - **Simple dropdown UI** at the top-left of the review page
-- **SRS sorting** - items are sorted by SRS stage, highest first by default, with a toggle button that cycles through descending (`SRS ↓`), ascending (`SRS ↑`), and no sorting (`SRS —`, the original random order)
+- **SRS sorting** - items are sorted by SRS stage (as WaniKani reports it for the session), highest first by default, with a toggle button that cycles through descending (`SRS ↓`), ascending (`SRS ↑`), and no sorting (`SRS —`, the original random order)
 - **Level persistence** - your selection and sort direction are saved across sessions
 - **Accurate quiz statistics** - the review header's "to go" count and progress bar reflect the selected level; "completed" stays the session-wide total
 - **Automatic level switching** - when the selected level runs out, the filter moves to the closest level that still has reviews (preferring the lower one on a tie)
+- **No repeats** - changing the level or sort mode mid-session never brings back items you have already answered
 - **Empty queue detection** - shows a message if no items from the selected level are available
-- **Graceful error handling** - continues working even if data loading fails
+- **Safe failure** - if WaniKani's item data cannot be loaded, the filter tells you and stays out of the way for that session
 
 ## Prerequisites
 
@@ -50,7 +51,24 @@ Alternative: Copy the contents of `wanikani-level-filter.user.js` and create a n
 - When a specific level is selected, only that level's items are kept in the active queue
 - Items from other levels are not removed from WaniKani - they come back as soon as you pick their level or "All Levels"
 - When the selected level has nothing left, the script switches to the closest level that still has reviews and shows a short notification
+- Items you have already answered are left out whenever the queue is rebuilt (WaniKani no longer announces finished items, so the script works this out from its live quiz queue, checked against the "completed" counter)
 - Only review and extra study sessions are filtered; lessons are never touched
+
+## Development
+
+The tests load the script into a stand-in WaniKani review page in headless Chromium, with fake versions of WKOF, the Queue Manipulator and Turbo navigation. They need Node.js 20 or newer.
+
+```bash
+npm install
+```
+
+```bash
+npx playwright install chromium
+```
+
+```bash
+npm test
+```
 
 ## License
 
