@@ -2,7 +2,7 @@
 // @name         WaniKani Level Filter
 // @namespace    wanikani-level-filter
 // @description  Filter reviews by level during active review sessions
-// @version      1.8.0
+// @version      1.8.1
 // @author       doutatsu
 // @match        https://www.wanikani.com/*
 // @match        https://preview.wanikani.com/*
@@ -331,7 +331,10 @@
     // Whether we have switched on back-to-back (the Queue Manipulator's
     // completeSubjectsInOrder), so it is handed back when we switch it off or
     // the user leaves reviews
-    backToBackApplied: false
+    backToBackApplied: false,
+    // The <body> Turbo is rendering, from turbo:before-render until
+    // turbo:render (see releaseLeftoverTurboBody)
+    turboNewBody: null
   };
 
   // ============================================
@@ -365,7 +368,11 @@
   // A page render is a new quiz session (or none). This runs before the Queue
   // Manipulator re-applies our filter for the new page: it handles the same
   // event, but asynchronously.
-  document.addEventListener('turbo:before-render', resetSessionTracking);
+  document.addEventListener('turbo:before-render', (event) => {
+    resetSessionTracking();
+    state.turboNewBody = (event.detail && event.detail.newBody) || null;
+  });
+  document.addEventListener('turbo:render', releaseLeftoverTurboBody);
 
   // ============================================
   // SECTION 4: DATA LOADING FUNCTIONS
@@ -1804,6 +1811,32 @@
     ];
     for (const eventName of syncEvents) {
       window.addEventListener(eventName, scheduleQuizStatisticsSync);
+    }
+  }
+
+  /**
+   * Work around WaniKani's in-place page updates breaking the Queue
+   * Manipulator.
+   *
+   * WaniKani renders Turbo visits by morphing the current page into the new
+   * one rather than swapping in the new <body>: the new page's unmatched parts
+   * are moved into the live page and its matched parts stay behind, so the new
+   * <body> ends up outside the document and half emptied. Queue Manipulator
+   * 1.19 remembers that body from turbo:before-render and keeps working
+   * against it, falling back to the live page only once it has no children
+   * left. Every queue change after the visit then crashed looking for the
+   * quiz queue in it, before our filter ever ran: on a session reached from
+   * the dashboard there was no filtering and no menu until a full reload.
+   *
+   * Emptying the leftover body once Turbo has finished with it makes the
+   * library fall back to the live page. A body that Turbo did swap in is in
+   * the document and is left alone.
+   */
+  function releaseLeftoverTurboBody() {
+    const newBody = state.turboNewBody;
+    state.turboNewBody = null;
+    if (newBody && !newBody.isConnected) {
+      newBody.replaceChildren();
     }
   }
 

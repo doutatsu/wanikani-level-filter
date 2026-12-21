@@ -61,7 +61,7 @@ Alternative: Copy the contents of `wanikani-level-filter.user.js` and create a n
 
 ## Development
 
-The tests load the script into a stand-in WaniKani review page in headless Chromium, with fake versions of WKOF, the Queue Manipulator and Turbo navigation. They need Node.js 20 or newer.
+The tests load the script into stand-in WaniKani pages in headless Chromium, with fake versions of WKOF, WaniKani's quiz controllers and Turbo navigation. Most use a fake Queue Manipulator; the Turbo navigation tests run the real one (the pinned version, copied unchanged into `tests/vendor`). They need Node.js 20 or newer.
 
 ```bash
 npm install
